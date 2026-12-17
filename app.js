@@ -175,14 +175,51 @@ if ("speechSynthesis" in window) { loadVoices(); speechSynthesis.onvoiceschanged
 function pickVoice() {
   const p = P(); if (p && p.settings.voice) { const v = VOICES.find(v => v.voiceURI === p.settings.voice); if (v) return v; }
   const es = VOICES.filter(v => /es[-_]ES/i.test(v.lang));
-  return es.find(v => /google|mónica|monica|lucía|lucia|elvira|álvaro|alvaro|jorge|premium|enhanced/i.test(v.name)) || es[0] || VOICES[0] || null;
+  return es.find(v => /google/i.test(v.name)) || es.find(v => /premium|enhanced|mejorad|natural|neural/i.test(v.name)) ||
+    es.find(v => /mónica|monica|lucía|lucia|elvira|álvaro|alvaro|jorge/i.test(v.name)) || es[0] || VOICES[0] || null;
 }
 let speakToken = 0, curUtt = null, ttsUnlocked = false, ttsWarned = false;
 // iOS/Safari: audio must be "unlocked" inside a real tap before later (async) speech will play.
+// Natural recorded audio (neural Castilian voice), packed per topic in /audio. Falls back to device TTS.
+const SILENT = "data:audio/wav;base64,UklGRrQBAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YZABAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA";
+const player = new Audio(); player.preload = "auto";
+let AIDX = null; const PACKS = {}, CLIPS = new Map();
+fetch("audio/index.json?v=1").then(r => r.ok ? r.json() : null).then(j => { AIDX = j; }).catch(() => {});
+function getPack(p) {
+  return PACKS[p] || (PACKS[p] = fetch("audio/" + p + ".bin?v=1").then(r => { if (!r.ok) throw new Error("pack"); return r.arrayBuffer(); }).catch(e => { delete PACKS[p]; throw e; }));
+}
+function prefetchPacks(list) { list.forEach(p => { if (p) getPack(p).catch(() => {}); }); }
+async function clipUrl(key) {
+  if (CLIPS.has(key)) return CLIPS.get(key);
+  const [p, o, l] = AIDX[key], buf = await getPack(p);
+  const url = URL.createObjectURL(new Blob([buf.slice(o, o + l)], { type: "audio/mpeg" }));
+  CLIPS.set(key, url); return url;
+}
 function unlockTTS() {
-  if (ttsUnlocked || !("speechSynthesis" in window)) return;
+  if (ttsUnlocked) return;
   ttsUnlocked = true;
+  try { player.src = SILENT; const pr = player.play(); if (pr) pr.catch(() => {}); } catch (e) {}
+  if (!("speechSynthesis" in window)) return;
   try { const u = new SpeechSynthesisUtterance(" "); u.volume = 0; u.lang = "es-ES"; speechSynthesis.speak(u); } catch (e) {}
+}
+const clearPlaying = () => document.querySelectorAll(".playing").forEach(b => b.classList.remove("playing"));
+async function playClip(key, rate, tok) {
+  try { speechSynthesis.cancel(); } catch (e) {}
+  player.pause();
+  const url = await clipUrl(key);
+  if (tok !== speakToken) return tok;
+  player.src = url;
+  player.playbackRate = Math.max(0.5, Math.min(1.5, (rate || (P() ? P().settings.rate : 0.95)) / 0.95));
+  try { player.preservesPitch = true; } catch (e) {}
+  await player.play();
+  await new Promise(res => { const done = () => { player.onended = player.onpause = player.onerror = null; res(); }; player.onended = done; player.onpause = done; player.onerror = done; });
+  if (tok === speakToken) clearPlaying();
+  return tok;
+}
+function speak(text, rate) {
+  const key = String(text).trim(), tok = ++speakToken;
+  if (AIDX && AIDX[key]) return playClip(key, rate, tok).catch(() => tok === speakToken ? ttsSpeak(text, rate, tok) : tok);
+  return ttsSpeak(text, rate, tok);
 }
 document.addEventListener("pointerdown", unlockTTS, true);
 document.addEventListener("touchend", unlockTTS, true);
@@ -190,15 +227,16 @@ function ttsWarn() {
   if (ttsWarned) return; ttsWarned = true;
   toast(/iphone|ipad|ipod/i.test(navigator.userAgent) ? "No sound? Turn the volume up and switch off silent mode (the side switch)." : "No sound? Check your volume, then tap the speaker again.");
 }
-function speak(text, rate) {
-  if (!("speechSynthesis" in window)) { ttsWarn(); return Promise.resolve(); }
-  const synth = speechSynthesis, tok = ++speakToken;
+function ttsSpeak(text, rate, tok) {
+  if (!("speechSynthesis" in window)) { ttsWarn(); clearPlaying(); return Promise.resolve(tok); }
+  const synth = speechSynthesis;
+  try { player.pause(); } catch (e) {}
   const busy = synth.speaking || synth.pending;
   if (busy) { try { synth.cancel(); } catch (e) {} }
   const words = clean(text);
   return new Promise(res => {
     let done = false;
-    const finish = () => { if (done) return; done = true; document.querySelectorAll(".playing").forEach(b => b.classList.remove("playing")); res(tok); };
+    const finish = () => { if (done) return; done = true; clearPlaying(); res(tok); };
     const go = attempt => {
       if (tok !== speakToken) return finish();
       const u = new SpeechSynthesisUtterance(words);
@@ -350,8 +388,9 @@ function renderOnboard() {
 
 // ---------- Placement test ----------
 function startPlacement(retake) {
+  prefetchPacks(["place", "w0", "w1", "w2"]);
   PL = { retake: !!retake, stage: "self", self: [], band: 0, items: [], bi: 0, bandScores: [], gi: 0, gOk: 0, gW: 0, gRun: 0, li: 0, lOk: 0, q: null, total: 0, done: 0 };
-  if (retake) UI.overlay = "placement";
+  if (retake) UI.overlay = "placement"; else savePL();
   render();
 }
 function bandItems(b) {
@@ -396,6 +435,7 @@ function renderPlacement() {
     <button class="opt ghost" data-a="plAns" data-v="-1">No lo sé · I don't know</button></div>
     <p class="small muted center">Don't guess. "No lo sé" gives the most accurate result.</p></div></main>`;
 }
+function savePL() { if (PL && !PL.retake) { DB.pl = PL; save(); } }
 function plAnswer(v) {
   const q = plQuestion(); const ok = v === q.a; PL.done++;
   if (PL.stage === "vocab") {
@@ -418,6 +458,7 @@ function plAnswer(v) {
     PL.li++; PL.lOpts = null;
     if (PL.li >= PLACEMENT_LISTEN.length) finishPlacement();
   }
+  savePL();
   render();
   if (PL && PL.stage === "listen") speak(PLACEMENT_LISTEN[PL.li].es);
 }
@@ -466,7 +507,7 @@ function applyPlacement() {
     p.cards[c.id] = { s: 2, ivl, ease: 2.5, reps: 2, lapses: 0, due: addDays(t, rnd(3, 45)), assumed: 1 };
   });
   p.tests.push({ date: t, level: r.level, score: r.score, kb: r.kb });
-  p.onboarded = true; _order = null;
+  p.onboarded = true; _order = null; delete DB.pl;
   PL = null; UI.overlay = null; UI.tab = "today"; save(); render();
   toast("¡Vamos! Day " + dayNum(p) + " starts now.");
 }
@@ -691,6 +732,7 @@ function startVerbs(focus) {
     items.push({ inf, t: tenses[Math.floor(Math.random() * tenses.length)], i: rnd(0, 5) });
   }
   VS = { items, i: 0, checked: null, input: "", ok: 0, focus };
+  prefetchPacks([...new Set(items.map(x => "v_" + x.inf))]);
   UI.overlay = "verbs"; render();
 }
 function renderVerbs() {
@@ -730,7 +772,8 @@ function verbCheck(skip) {
 }
 
 // ---------- Stories ----------
-function openStory(id) { ST = { id, showEn: false, en: {}, q: -1, qa: [], playing: false, cur: -1, scores: {} }; UI.overlay = "story"; render(); }
+function openStory(id) {
+  prefetchPacks([id]); ST = { id, showEn: false, en: {}, q: -1, qa: [], playing: false, cur: -1, scores: {} }; UI.overlay = "story"; render(); }
 function renderStory() {
   const s = STORIES.find(x => x.id === ST.id);
   if (ST.q >= 0) {
@@ -770,7 +813,7 @@ function renderStory() {
   </main>`;
 }
 async function playAll() {
-  if (ST.playing) { ST.playing = false; speakToken++; try { speechSynthesis.cancel(); } catch (e) {} ST.cur = -1; render(); return; }
+  if (ST.playing) { ST.playing = false; speakToken++; try { speechSynthesis.cancel(); player.pause(); } catch (e) {} ST.cur = -1; render(); return; }
   const s = STORIES.find(x => x.id === ST.id); ST.playing = true;
   for (let i = 0; i < s.lines.length; i++) {
     if (!ST || !ST.playing) return;
@@ -880,9 +923,10 @@ function renderSettings() {
     <label class="fld">Partner's name<input data-set="partner" value="${esc(p.partner)}"></label>
     <label class="fld">New words & phrases per day: <b id="npdV">${p.newPerDay}</b><input type="range" min="5" max="40" step="1" value="${p.newPerDay}" data-set="newPerDay"></label>
     <label class="fld">Daily goal (minutes): <b id="gmV">${p.goalMin}</b><input type="range" min="10" max="120" step="5" value="${p.goalMin}" data-set="goalMin"></label>
-    <label class="fld">Speech speed: <b id="rtV">${p.settings.rate}</b><input type="range" min="0.6" max="1.2" step="0.05" value="${p.settings.rate}" data-set="rate"></label>
-    <label class="fld">Voice<select data-set="voice"><option value="">Automatic (best Spain voice)</option>${VOICES.map(v => `<option value="${esc(v.voiceURI)}" ${v.voiceURI === p.settings.voice ? "selected" : ""}>${esc(v.name)} (${v.lang})</option>`).join("")}</select></label>
-    <button class="btn ghost" data-a="say" data-t="Hola, ¿qué tal? Vamos a practicar un poco de español.">${icon("sound")} Test voice</button>
+    <label class="fld">Audio speed: <b id="rtV">${p.settings.rate}</b><input type="range" min="0.6" max="1.2" step="0.05" value="${p.settings.rate}" data-set="rate"></label>
+    <p class="small muted">All app content uses natural recorded audio (Castilian Spanish). The voice below is only a backup for anything without a recording.</p>
+    <label class="fld">Backup voice<select data-set="voice"><option value="">Automatic (best Spain voice)</option>${VOICES.map(v => `<option value="${esc(v.voiceURI)}" ${v.voiceURI === p.settings.voice ? "selected" : ""}>${esc(v.name)} (${v.lang})</option>`).join("")}</select></label>
+    <button class="btn ghost" data-a="say" data-t="¿Me puedes ayudar?">${icon("sound")} Test audio</button>
     <label class="fld">Why<textarea data-set="why" rows="2">${esc(p.why)}</textarea></label>
     <label class="fld">Stakes<input data-set="stakes" value="${esc(p.stakes)}"></label>
     <label class="fld">Reminder time<input type="time" data-set="remind" value="${esc(p.remind)}"></label>
@@ -1007,7 +1051,7 @@ const ACTIONS = {
   tab: el => { UI.tab = el.dataset.t; render(); window.scrollTo(0, 0); },
   go: el => { UI.modal = null; goTask(el.dataset.k); },
   nextTask: () => { checkDayDone(); const n = tasks().find(t => !t.done); UI.overlay = null; if (n && !UI.modal) goTask(n.k); else render(); },
-  closeOverlay: () => { if (ST) { ST.playing = false; try { speechSynthesis.cancel(); } catch (e) {} } UI.overlay = null; SS = VS = ST = null; if (PL && PL.retake) PL = null; checkDayDone(); render(); },
+  closeOverlay: () => { if (ST) { ST.playing = false; speakToken++; try { speechSynthesis.cancel(); player.pause(); } catch (e) {} } UI.overlay = null; SS = VS = ST = null; if (PL && PL.retake) PL = null; checkDayDone(); render(); },
   say: el => { el.classList.add("playing"); speak(el.dataset.t); },
   sayslow: el => { el.classList.add("playing"); speak(el.dataset.t, 0.7); },
   obStart: () => { UI.ob = "profile"; render(); },
@@ -1019,7 +1063,7 @@ const ACTIONS = {
     p.why = $("#obWhy").value.trim(); p.stakes = $("#obStakes").value.trim(); p.remind = $("#obRemind").value || "19:30";
     save(); startPlacement(false);
   },
-  plSelf: el => { PL.self.push(+el.dataset.v); PL.done++; if (PL.self.length >= 2) PL.stage = "vocab"; render(); },
+  plSelf: el => { PL.self.push(+el.dataset.v); PL.done++; if (PL.self.length >= 2) PL.stage = "vocab"; savePL(); render(); },
   plAns: el => plAnswer(+el.dataset.v),
   plApply: () => applyPlacement(),
   retest: () => startPlacement(true),
@@ -1114,6 +1158,10 @@ window.addEventListener("beforeinstallprompt", e => { e.preventDefault(); UI.def
 receiveReport();
 window.addEventListener("hashchange", () => { if (receiveReport()) render(); });
 if (DB.active && !DB.profiles[DB.active]) DB.active = null;
-if (DB.active && P() && !P().onboarded) { PL = null; UI.ob = "profile"; delete DB.profiles[DB.active]; DB.active = null; save(); }
+if (DB.active && P() && !P().onboarded) {
+  if (DB.pl && !DB.pl.retake) { PL = DB.pl; prefetchPacks(["place", "w0", "w1", "w2"]); } // resume the level test where it was left
+  else { PL = null; UI.ob = "profile"; delete DB.profiles[DB.active]; DB.active = null; save(); }
+}
 render();
+if (P() && P().onboarded) { const kb = Math.min(6, P().knownBands || 0); prefetchPacks(["chunks", "w" + kb, kb < 6 ? "w" + (kb + 1) : "", storyOfDay(P()).id]); }
 if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js").catch(() => {});

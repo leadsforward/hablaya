@@ -1,6 +1,6 @@
 // HablaYa service worker: works offline, updates in the background.
-const CACHE = "hablaya-v2";
-const SHELL = ["./", "index.html", "styles.css?v=2", "data.js?v=2", "content.js?v=2", "app.js?v=2", "manifest.webmanifest", "icon-192.png", "apple-touch-icon.png"];
+const CACHE = "hablaya-v3";
+const SHELL = ["./", "index.html", "styles.css?v=3", "data.js?v=3", "content.js?v=3", "app.js?v=3", "manifest.webmanifest", "icon-192.png", "apple-touch-icon.png"];
 self.addEventListener("install", e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener("activate", e => {
   e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));
