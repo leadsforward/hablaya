@@ -177,15 +177,55 @@ function pickVoice() {
   const es = VOICES.filter(v => /es[-_]ES/i.test(v.lang));
   return es.find(v => /google|mónica|monica|lucía|lucia|elvira|álvaro|alvaro|jorge|premium|enhanced/i.test(v.name)) || es[0] || VOICES[0] || null;
 }
-let speakToken = 0;
+let speakToken = 0, curUtt = null, ttsUnlocked = false, ttsWarned = false;
+// iOS/Safari: audio must be "unlocked" inside a real tap before later (async) speech will play.
+function unlockTTS() {
+  if (ttsUnlocked || !("speechSynthesis" in window)) return;
+  ttsUnlocked = true;
+  try { const u = new SpeechSynthesisUtterance(" "); u.volume = 0; u.lang = "es-ES"; speechSynthesis.speak(u); } catch (e) {}
+}
+document.addEventListener("pointerdown", unlockTTS, true);
+document.addEventListener("touchend", unlockTTS, true);
+function ttsWarn() {
+  if (ttsWarned) return; ttsWarned = true;
+  toast(/iphone|ipad|ipod/i.test(navigator.userAgent) ? "No sound? Turn the volume up and switch off silent mode (the side switch)." : "No sound? Check your volume, then tap the speaker again.");
+}
 function speak(text, rate) {
-  if (!("speechSynthesis" in window)) return Promise.resolve();
-  const tok = ++speakToken;
-  try { speechSynthesis.cancel(); } catch (e) {}
-  const u = new SpeechSynthesisUtterance(clean(text));
-  u.lang = "es-ES"; const v = pickVoice(); if (v) u.voice = v;
-  u.rate = rate || (P() ? P().settings.rate : 0.95);
-  return new Promise(res => { u.onend = () => res(tok); u.onerror = () => res(tok); speechSynthesis.speak(u); });
+  if (!("speechSynthesis" in window)) { ttsWarn(); return Promise.resolve(); }
+  const synth = speechSynthesis, tok = ++speakToken;
+  const busy = synth.speaking || synth.pending;
+  if (busy) { try { synth.cancel(); } catch (e) {} }
+  const words = clean(text);
+  return new Promise(res => {
+    let done = false;
+    const finish = () => { if (done) return; done = true; document.querySelectorAll(".playing").forEach(b => b.classList.remove("playing")); res(tok); };
+    const go = attempt => {
+      if (tok !== speakToken) return finish();
+      const u = new SpeechSynthesisUtterance(words);
+      u.lang = "es-ES";
+      const v = attempt === 0 ? pickVoice() : null; if (v) u.voice = v;
+      u.rate = rate || (P() ? P().settings.rate : 0.95);
+      let started = false;
+      u.onstart = () => { started = true; };
+      u.onend = () => { if (curUtt === u) curUtt = null; finish(); };
+      u.onerror = e => {
+        if (e.error === "interrupted" || e.error === "canceled") return finish();
+        if (!started && attempt === 0) setTimeout(() => go(1), 150); else { ttsWarn(); finish(); }
+      };
+      curUtt = u; // keep a reference: Safari can garbage-collect a playing utterance
+      try { synth.resume(); } catch (e) {}
+      synth.speak(u);
+      // Watchdog: if nothing started, retry once with the default voice, then warn.
+      setTimeout(() => {
+        if (started || done || tok !== speakToken) return;
+        if (attempt === 0) { try { synth.cancel(); } catch (e) {} setTimeout(() => go(1), 150); }
+        else { ttsWarn(); finish(); }
+      }, 1800);
+      // Safety net: some browsers never fire onend.
+      setTimeout(finish, 2500 + words.length * 110 / (u.rate || 1));
+    };
+    if (busy) setTimeout(() => go(0), 150); else go(0);
+  });
 }
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 function listen() {
@@ -968,8 +1008,8 @@ const ACTIONS = {
   go: el => { UI.modal = null; goTask(el.dataset.k); },
   nextTask: () => { checkDayDone(); const n = tasks().find(t => !t.done); UI.overlay = null; if (n && !UI.modal) goTask(n.k); else render(); },
   closeOverlay: () => { if (ST) { ST.playing = false; try { speechSynthesis.cancel(); } catch (e) {} } UI.overlay = null; SS = VS = ST = null; if (PL && PL.retake) PL = null; checkDayDone(); render(); },
-  say: el => speak(el.dataset.t),
-  sayslow: el => speak(el.dataset.t, 0.7),
+  say: el => { el.classList.add("playing"); speak(el.dataset.t); },
+  sayslow: el => { el.classList.add("playing"); speak(el.dataset.t, 0.7); },
   obStart: () => { UI.ob = "profile"; render(); },
   pickChip: el => { document.querySelectorAll(`[data-group="${el.dataset.group}"]`).forEach(b => b.classList.remove("on")); el.classList.add("on"); },
   obSave: () => {
