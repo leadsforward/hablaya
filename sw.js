@@ -11,7 +11,13 @@ self.addEventListener("fetch", e => {
   const url = new URL(req.url);
   const isFont = /fonts\.(googleapis|gstatic)\.com$/.test(url.hostname);
   if (url.origin !== location.origin && !isFont) return;
-  // Stale-while-revalidate: instant from cache, refreshed from the network for next time.
+  // Pages: network first (so updates show immediately), cache when offline.
+  if (req.mode === "navigate") {
+    e.respondWith(fetch(req).then(res => { const c = res.clone(); caches.open(CACHE).then(cache => cache.put("./", c)); return res; })
+      .catch(() => caches.match("./", { ignoreSearch: true }).then(r => r || caches.match("index.html"))));
+    return;
+  }
+  // Assets (versioned URLs): instant from cache, refreshed from the network for next time.
   e.respondWith(caches.open(CACHE).then(async cache => {
     const hit = await cache.match(req, { ignoreSearch: req.mode === "navigate" });
     const net = fetch(req).then(res => { if (res && (res.ok || res.type === "opaque")) cache.put(req, res.clone()); return res; }).catch(() => hit);
